@@ -1,0 +1,135 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="strict-origin-when-cross-origin">
+  <title>{% if plan %}{{ plan.summary.number_of_fuel_stops }} fuel stops · ${{ plan.summary.total_fuel_cost|floatformat:2 }}{% else %}Fuel route{% endif %}</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+        integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="">
+  <style>
+    :root { --ink: #1f2933; --muted: #616e7c; --line: #e4e7eb; --accent: #0b6bcb; }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; height: 100%; font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--ink); }
+    .layout { display: grid; grid-template-columns: 380px 1fr; height: 100vh; }
+    aside { overflow-y: auto; border-right: 1px solid var(--line); padding: 20px; background: #fff; }
+    #map { height: 100%; }
+    h1 { font-size: 17px; margin: 0 0 4px; }
+    .od { color: var(--muted); font-size: 13px; margin-bottom: 16px; }
+    .kpis { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 18px; }
+    .kpi { border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; }
+    .kpi b { display: block; font-size: 19px; font-variant-numeric: tabular-nums; }
+    .kpi span { color: var(--muted); font-size: 12px; }
+    .kpi.main { grid-column: span 2; background: #f0f7ff; border-color: #cfe3fb; }
+    .kpi.main b { font-size: 26px; color: var(--accent); }
+    ol { list-style: none; padding: 0; margin: 0; }
+    li { display: grid; grid-template-columns: 28px 1fr auto; gap: 10px; padding: 10px 0; border-top: 1px solid var(--line); cursor: pointer; }
+    li:hover { background: #f8fafc; }
+    .num { width: 24px; height: 24px; border-radius: 50%; background: var(--accent); color: #fff; font-weight: 600; font-size: 12px; display: grid; place-items: center; }
+    .name { font-weight: 600; }
+    .sub { color: var(--muted); font-size: 12px; }
+    .cost { text-align: right; font-variant-numeric: tabular-nums; }
+    .cost b { display: block; }
+    .note { color: var(--muted); font-size: 12px; margin-top: 16px; }
+    .error { padding: 40px; max-width: 640px; }
+    .pin { width: 26px; height: 26px; border-radius: 50%; color: #fff; font-weight: 700; font-size: 12px; display: grid; place-items: center; border: 2px solid #fff; box-shadow: 0 1px 4px rgba(0,0,0,.4); }
+    @media (max-width: 800px) { .layout { grid-template-columns: 1fr; grid-template-rows: 45vh 1fr; } aside { order: 2; } }
+  </style>
+</head>
+<body>
+{% if error %}
+  <div class="error">
+    <h1>Could not plan this route</h1>
+    <p>{{ error }}</p>
+    <p class="sub">Usage: <code>/api/v1/route/map/?start=Chicago, IL&amp;finish=Houston, TX</code></p>
+  </div>
+{% else %}
+  <div class="layout">
+    <aside>
+      <h1>Fuel plan</h1>
+      <div class="od">{{ plan.start.label }}<br>→ {{ plan.finish.label }}</div>
+      <div class="kpis">
+        <div class="kpi main"><b>${{ plan.summary.total_fuel_cost|floatformat:2 }}</b><span>total fuel cost</span></div>
+        <div class="kpi"><b>{{ plan.route.distance_miles|floatformat:0 }} mi</b><span>{{ plan.route.duration_hours|floatformat:1 }} h driving</span></div>
+        <div class="kpi"><b>{{ plan.summary.number_of_fuel_stops }}</b><span>fuel stops</span></div>
+        <div class="kpi"><b>{{ plan.summary.total_gallons_purchased|floatformat:1 }} gal</b><span>purchased</span></div>
+        <div class="kpi"><b>{% if plan.summary.average_price_paid_per_gallon %}${{ plan.summary.average_price_paid_per_gallon|floatformat:3 }}{% else %}–{% endif %}</b><span>avg price paid / gal</span></div>
+      </div>
+      <ol id="stops">
+        {% for s in plan.fuel_stops %}
+        <li data-index="{{ forloop.counter0 }}">
+          <div class="num">{{ s.stop_number }}</div>
+          <div>
+            <div class="name">{{ s.name }}</div>
+            <div class="sub">{{ s.city }}, {{ s.state }} · mile {{ s.miles_from_start|floatformat:0 }}</div>
+            <div class="sub">{{ s.address }}</div>
+          </div>
+          <div class="cost"><b>${{ s.cost|floatformat:2 }}</b><span class="sub">{{ s.gallons_purchased|floatformat:1 }} gal @ ${{ s.price_per_gallon|floatformat:3 }}</span></div>
+        </li>
+        {% empty %}
+        <li><div></div><div class="sub">No fuel stop needed: the trip fits in one full tank.</div><div></div></li>
+        {% endfor %}
+      </ol>
+      <p class="note">Assumes {{ plan.assumptions.vehicle_range_miles|floatformat:0 }} mi range, {{ plan.assumptions.miles_per_gallon|floatformat:0 }} mpg and a full tank at the start. The total covers fuel bought along the way.</p>
+    </aside>
+    <div id="map"></div>
+  </div>
+  {{ plan|json_script:"plan-data" }}
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+          integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
+  <script>
+    const plan = JSON.parse(document.getElementById("plan-data").textContent);
+    const map = L.map("map", { zoomSnap: 0.25 });
+    // Base map: OpenStreetMap tiles. OSM answers a blocked or rate-limited client with
+    // an "Access blocked" *image* (HTTP 403), which <img> loads without an error, so we
+    // probe one tile with fetch() (OSM allows CORS) and check the status. If OSM is not
+    // usable, we fall back to Esri's World Street Map tiles (also free, no API key).
+    const ATTR_OSM = '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors';
+    let base = null;
+    const useFallback = () => {
+      if (base && base.options.provider === "esri") return;
+      if (base) map.removeLayer(base);
+      base = L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}", {
+        provider: "esri", maxZoom: 19,
+        attribution: "Tiles &copy; Esri &mdash; Sources: Esri, HERE, Garmin, USGS, NGA, EPA, USDA, NPS · Routing: OSRM",
+      }).addTo(map);
+    };
+    const useOsm = () => {
+      base = L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+        provider: "osm", maxZoom: 19, referrerPolicy: "strict-origin-when-cross-origin",
+        attribution: `${ATTR_OSM} · Routing: OSRM`,
+      }).addTo(map);
+      let errors = 0;
+      base.on("tileerror", () => { if (++errors === 3) useFallback(); });
+    };
+    fetch("https://tile.openstreetmap.org/3/2/3.png", { referrerPolicy: "strict-origin-when-cross-origin", cache: "no-store" })
+      .then((r) => (r.ok ? useOsm() : useFallback()))
+      .catch(useFallback);
+
+    const line = L.geoJSON(plan.route.geometry, { style: { color: "#0b6bcb", weight: 5, opacity: 0.85 } }).addTo(map);
+    map.fitBounds(line.getBounds(), { padding: [30, 30] });
+
+    const pin = (text, color) => L.divIcon({ className: "", html: `<div class="pin" style="background:${color}">${text}</div>`, iconSize: [26, 26], iconAnchor: [13, 13] });
+    const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+    L.marker([plan.start.lat, plan.start.lon], { icon: pin("A", "#2f9e44") }).addTo(map).bindPopup(`<b>Start</b><br>${esc(plan.start.label)}`);
+    L.marker([plan.finish.lat, plan.finish.lon], { icon: pin("B", "#e03131") }).addTo(map).bindPopup(`<b>Finish</b><br>${esc(plan.finish.label)}`);
+
+    const markers = plan.fuel_stops.map((s) =>
+      L.marker([s.location.lat, s.location.lon], { icon: pin(s.stop_number, "#0b6bcb") }).addTo(map).bindPopup(
+        `<b>${s.stop_number}. ${esc(s.name)}</b><br>${esc(s.address)}<br>${esc(s.city)}, ${esc(s.state)}<br>` +
+        `Mile ${s.miles_from_start} · $${s.price_per_gallon.toFixed(3)}/gal<br>` +
+        `Buy ${s.gallons_purchased.toFixed(1)} gal = <b>$${s.cost.toFixed(2)}</b>`
+      )
+    );
+    document.querySelectorAll("#stops li[data-index]").forEach((li) =>
+      li.addEventListener("click", () => {
+        const m = markers[+li.dataset.index];
+        map.setView(m.getLatLng(), 11);
+        m.openPopup();
+      })
+    );
+  </script>
+{% endif %}
+</body>
+</html>
